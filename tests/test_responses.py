@@ -127,8 +127,11 @@ def test_context_and_history():
             {'role':'assistant','content':[{'type':'output_text','text':'您好'}]}], instructions='系统'))
         assert result.status_code == 400
         assert result.json()['error']['code'] == 'context_length_exceeded'
-        assert engine.prepared[0][0][0]['content'] == '系统'
-        assert engine.prepared[0][0][1]['role'] == 'system'
+        assert engine.prepared[0][0] == [
+            {'role': 'system', 'content': '系统\n\n规则'},
+            {'role': 'user', 'content': '你好'},
+            {'role': 'assistant', 'content': '您好'},
+        ]
         assert 'responses_inflight 0.0' in client.get('/metrics').text
 
 

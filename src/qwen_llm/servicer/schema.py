@@ -58,6 +58,35 @@ class TextOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
     format: JsonSchemaFormat | PlainFormat = Field(default_factory=PlainFormat)
 
+    def prompt_instruction(self) -> str | None:
+        if self.format.type == "json_schema":
+            # 采样语法约束不把字段说明交给模型，提示中也需要投影同源 schema。
+            return 'Return JSON matching this schema and its field descriptions:\n' + json.dumps(
+                self.format.json_schema, ensure_ascii=False, separators=(',', ':'))
+        if self.format.type == "json_object":
+            return 'Return a valid JSON object.'
+        return None
+
+
+def merge_system_prefix(messages: list[dict], *, suffix: str | None = None) -> list[dict]:
+    """将模板只接受的首置指令合并，保持其余对话的顺序。"""
+    instructions = []
+    conversation = []
+    for message in messages:
+        if message['role'] not in ('system', 'developer'):
+            conversation.append(message)
+            continue
+        if conversation:
+            raise ValueError('system 和 developer 消息只能出现在对话开头')
+        if not isinstance(message['content'], str):
+            raise ValueError('system 和 developer 消息仅支持文本内容')
+        instructions.append(message['content'])
+    if suffix is not None:
+        instructions.append(suffix)
+    if instructions:
+        conversation.insert(0, {'role': 'system', 'content': '\n\n'.join(instructions)})
+    return conversation
+
 
 class ResponseRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -114,16 +143,8 @@ class ResponseRequest(BaseModel):
 
     def messages(self) -> list[dict]:
         messages = []
-        instructions = self.instructions or ""
-        if self.text.format.type == "json_schema":
-            # 采样语法约束不把字段说明交给模型。投影请求自带的同源 schema，
-            # 让字段含义参与生成；业务指令与字段说明仍由调用方提供。
-            instructions += '\n\nReturn JSON matching this schema and its field descriptions:\n' + json.dumps(
-                self.text.format.json_schema, ensure_ascii=False, separators=(',', ':'))
-        elif self.text.format.type == "json_object":
-            instructions += '\n\nReturn a valid JSON object.'
-        if instructions:
-            messages.append({"role": "system", "content": instructions})
+        if self.instructions:
+            messages.append({"role": "system", "content": self.instructions})
         if isinstance(self.input, str):
             messages.append({"role": "user", "content": self.input})
         for item in self.input if isinstance(self.input, list) else []:
@@ -159,8 +180,8 @@ class ResponseRequest(BaseModel):
             if role == 'assistant' and messages and set(messages[-1]) == {'role', 'content', 'reasoning_content'} and not messages[-1]['content']:
                 messages[-1]['content'] = content
             else:
-                messages.append({"role": "system" if role == "developer" else role, "content": content})
-        return messages
+                messages.append({"role": role, "content": content})
+        return merge_system_prefix(messages, suffix=self.text.prompt_instruction())
 
 
 def text_content(value, part_types):

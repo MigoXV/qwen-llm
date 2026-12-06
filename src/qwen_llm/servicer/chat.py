@@ -10,7 +10,7 @@ from typing import Any, Literal
 from jsonschema import Draft202012Validator, SchemaError, ValidationError
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
-from qwen_llm.servicer.schema import ResponseRequest
+from qwen_llm.servicer.schema import ResponseRequest, merge_system_prefix
 
 
 class ChatRequest(BaseModel):
@@ -111,7 +111,7 @@ class ChatRequest(BaseModel):
                 raise ValueError('message content 必须为文本或解析后的图像 part')
             if role != 'tool' and outstanding:
                 raise ValueError('工具调用必须先提供全部工具结果')
-            item = {'role': 'system' if role == 'developer' else role, 'content': content}
+            item = {'role': role, 'content': content}
             if 'reasoning_content' in msg:
                 if not isinstance(msg['reasoning_content'], str):
                     raise ValueError('reasoning_content 必须为文本')
@@ -142,7 +142,7 @@ class ChatRequest(BaseModel):
             result.append(item)
         if outstanding:
             raise ValueError('工具调用缺少结果')
-        return result
+        return merge_system_prefix(result)
 
     def prepare(self):
         fmt = self.response_format or {'type': 'text'}
@@ -160,20 +160,19 @@ class ChatRequest(BaseModel):
         if self.chat_template_kwargs is not None:
             kwargs['chat_template_kwargs'] = self.chat_template_kwargs
         response = ResponseRequest(**kwargs)
-        messages = self.messages_with_tool_choice()
-        # ResponseRequest inserts the structured-output instruction in its system message.
-        if fmt.get('type') != 'text':
-            messages.insert(0, response.messages()[0])
+        messages = merge_system_prefix(self.messages_with_tool_choice(), suffix=response.text.prompt_instruction())
         return PreparedChat(response, messages, self.tools if self.choice() != 'none' else None)
 
     def messages_with_tool_choice(self):
         messages = self.normalized_messages()
         choice = self.choice()
         if choice == 'required':
-            messages.insert(0, {'role': 'system', 'content': 'You must call at least one of the supplied functions.'})
+            instruction = 'You must call at least one of the supplied functions.'
         elif choice not in ('auto', 'none'):
-            messages.insert(0, {'role': 'system', 'content': f'You must call the function {choice}.'})
-        return messages
+            instruction = f'You must call the function {choice}.'
+        else:
+            return messages
+        return merge_system_prefix([{'role': 'system', 'content': instruction}, *messages])
 
 
 class PreparedChat:

@@ -1,6 +1,8 @@
 import json
 import pytest
 from fastapi.testclient import TestClient
+from openai import OpenAI
+from pydantic import BaseModel
 from qwen_llm.servicer.app import create_app
 from tests.test_responses import FakeEngine, payload, parse_sse
 
@@ -10,10 +12,90 @@ FORMAT = {"type": "json_schema", "name": "MeetingProduct", "schema": SCHEMA, "st
 
 
 class StructuredEngine(FakeEngine):
+    async def prepare(self, messages, effort):
+        instruction_positions = [i for i, msg in enumerate(messages) if msg['role'] in ('system', 'developer')]
+        assert instruction_positions in ([], [0])
+        if instruction_positions:
+            assert messages[0]['role'] == 'system'
+        return await super().prepare(messages, effort)
+
     async def generate(self, prompt, request_id, **kwargs):
         self.sampling = kwargs
         async for item in super().generate(prompt, request_id, **kwargs):
             yield item
+
+
+class Product(BaseModel):
+    text: str
+
+
+@pytest.mark.parametrize('request_input,instructions,expected_prefix,history', [
+    ([{'role': 'developer', 'content': '开发者要求'}, {'role': 'user', 'content': '你好'}],
+     None, '开发者要求', [{'role': 'user', 'content': '你好'}]),
+    ('你好', '顶层指令', '顶层指令', [{'role': 'user', 'content': '你好'}]),
+    ([{'role': 'system', 'content': [{'type': 'input_text', 'text': '系统要求'}]},
+      {'role': 'developer', 'content': '开发者要求'},
+      {'role': 'user', 'content': '你好'}, {'role': 'assistant', 'content': '您好'},
+      {'role': 'user', 'content': '继续'}],
+     '顶层指令', '顶层指令\n\n系统要求\n\n开发者要求',
+     [{'role': 'user', 'content': '你好'}, {'role': 'assistant', 'content': '您好'},
+      {'role': 'user', 'content': '继续'}]),
+])
+def test_responses_sdk_parse_merges_leading_instructions(request_input, instructions, expected_prefix, history):
+    engine = StructuredEngine(['{"text":"纪要"}'])
+    with TestClient(create_app(engine=engine)) as http, OpenAI(
+        api_key='local-test', base_url='http://testserver/v1', http_client=http, max_retries=0,
+        _strict_response_validation=True,
+    ) as client:
+        response = client.responses.parse(model='qwen3-14b', input=request_input, instructions=instructions,
+                                          text_format=Product, store=False)
+
+    assert response.status == 'completed'
+    assert response.output_parsed == Product(text='纪要')
+    assert response.text.format.strict is True
+    messages = engine.prepared[0][0]
+    prefix, schema = messages[0]['content'].split('\n\nReturn JSON matching this schema and its field descriptions:\n')
+    assert prefix == expected_prefix
+    assert json.loads(schema) == engine.sampling['json_schema'] == response.text.format.schema_
+    assert messages[1:] == history
+
+
+def test_chat_sdk_parse_merges_leading_instructions():
+    engine = StructuredEngine(['{"text":"纪要"}'])
+    messages = [{'role': 'system', 'content': '系统要求'},
+                {'role': 'developer', 'content': [{'type': 'text', 'text': '开发者要求'}]},
+                {'role': 'user', 'content': '你好'}]
+    with TestClient(create_app(engine=engine)) as http, OpenAI(
+        api_key='local-test', base_url='http://testserver/v1', http_client=http, max_retries=0,
+        _strict_response_validation=True,
+    ) as client:
+        reply = client.chat.completions.parse(model='qwen3-14b', messages=messages, response_format=Product)
+
+    assert reply.choices[0].message.parsed == Product(text='纪要')
+    prepared = engine.prepared[0][0]
+    prefix, schema = prepared[0]['content'].split('\n\nReturn JSON matching this schema and its field descriptions:\n')
+    assert prefix == '系统要求\n\n开发者要求'
+    assert json.loads(schema) == engine.sampling['json_schema']
+    assert prepared[1:] == messages[2:]
+
+
+@pytest.mark.parametrize('path,field,structured', [
+    ('/v1/responses', 'input', {'text': {'format': FORMAT}}),
+    ('/v1/chat/completions', 'messages', {'response_format': {
+        'type': 'json_schema', 'json_schema': {k: v for k, v in FORMAT.items() if k != 'type'},
+    }}),
+])
+@pytest.mark.parametrize('role', ['system', 'developer'])
+def test_late_instruction_is_rejected_before_engine(path, field, structured, role):
+    engine = StructuredEngine(['{"text":"纪要"}'])
+    with TestClient(create_app(engine=engine)) as client:
+        reply = client.post(path, json={'model': 'qwen3-14b', **structured, field: [
+            {'role': 'user', 'content': '你好'}, {'role': role, 'content': '中途指令'},
+        ]})
+    assert reply.status_code == 400
+    assert reply.json()['error']['code'] == 'invalid_request_error'
+    assert 'system 和 developer 消息只能出现在对话开头' in reply.json()['error']['message']
+    assert not engine.prepared
 
 
 @pytest.mark.parametrize('stream', [False, True])

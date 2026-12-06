@@ -76,6 +76,10 @@ def test_tools_multi_turn_and_stream():
         call = choice['message']['tool_calls'][0]
         assert choice['finish_reason'] == 'tool_calls'
         assert json.loads(call['function']['arguments']) == {'city': '北京', 'days': 2}
+        assert engine.prepared[0][0] == [
+            {'role': 'system', 'content': 'You must call at least one of the supplied functions.\n\n指令'},
+            {'role': 'user', 'content': '你好'},
+        ]
         assert engine.prepared[0][2] == TOOLS
         body['messages'] += [choice['message'], {'role': 'tool', 'tool_call_id': call['id'], 'content': '晴'}]
         response = client.post('/v1/chat/completions', json=body)
